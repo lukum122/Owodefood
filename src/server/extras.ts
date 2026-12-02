@@ -219,6 +219,11 @@ function vendorNet(o: any, vendor: any): number {
   const val = vendor?.commissionValue ?? 15;
   return Math.round(type === "flat" ? Math.max(0, sub - val) : Math.max(0, sub - (sub * val) / 100));
 }
+/** What a rider earns for delivering this order (delivery fee minus commission). */
+export async function riderEarningFor(o: any): Promise<number> {
+  return riderNet(o, await riderCommission());
+}
+
 function riderNet(o: any, comm: { type: string; value: number }): number {
   const fee = o.deliveryFee || 0;
   return Math.round(comm.type === "flat" ? Math.max(0, fee - comm.value) : Math.max(0, fee - (fee * comm.value) / 100));

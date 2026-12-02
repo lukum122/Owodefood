@@ -21,7 +21,12 @@ interface Deps {
   sendPushToUsers: (ids: string[], data: { title: string; body: string; url?: string; tag?: string; urgent?: boolean }) => Promise<void> | void;
   isAdminUser: (u: any) => boolean;
   isActiveEmployee: (u: any) => Promise<boolean>;
+  /** Posts to the admin Telegram (same group/DM as the order alerts). */
+  sendTelegram?: (html: string) => Promise<void> | void;
 }
+
+const escHtml = (t: string) => String(t || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const PUBLIC_APP_URL = (process.env.PUBLIC_APP_URL || "https://food.owode.ng").replace(/\/+$/, "");
 
 const PAIRS: Pair[] = ["customer_vendor", "customer_rider", "rider_vendor"];
 // After delivery, rider chats stay open 30 min and the restaurant chat 2 h,
@@ -150,7 +155,9 @@ async function threadAccess(deps: Deps, me: any, thread: any): Promise<Access> {
   const open = close === null || Date.now() < close;
   return {
     canRead: true,
-    canWrite: !!myRole && open,
+    // Admin/staff may JOIN an open order chat (shown as "Owode Support");
+    // the app keeps it view-only until they press "Join as Support".
+    canWrite: open && (!!myRole || isStaff),
     myRole,
     isStaff,
     recipients: Object.values(members).filter((id): id is string => !!id && id !== me.id),
@@ -277,6 +284,8 @@ export function registerChatRoutes(app: any, deps: Deps) {
         canWrite: access.canWrite,
         closesAt: access.closesAt,
         myRole: access.myRole,
+        // Staff looking at someone else's order chat: offer "Join as Support".
+        staffCanJoin: thread.kind === "order" && !access.myRole && access.isStaff && access.canWrite,
         hasMore: rows.length === limit,
       });
     } catch (e) {
@@ -319,8 +328,10 @@ export function registerChatRoutes(app: any, deps: Deps) {
       }
 
       const meRow = await loadUser(me.id);
-      const role = access.myRole as Role;
-      const senderName = role === "support" ? `${(meRow?.name || "Support").split(" ")[0]} (Support)`
+      const role = (access.myRole || (access.isStaff ? "support" : null)) as Role;
+      if (!role) return res.status(403).json({ error: "Forbidden" });
+      const senderName = role === "support" && thread.kind === "order" ? "Owode Support"
+        : role === "support" ? `${(meRow?.name || "Support").split(" ")[0]} (Support)`
         : role === "vendor" ? (access.people?.vendorName || meRow?.name || "Restaurant")
         : role === "rider" ? (access.people?.riderName || meRow?.name || "Rider")
         : (meRow?.name || "Customer");
@@ -387,6 +398,27 @@ export function registerChatRoutes(app: any, deps: Deps) {
           tag: `chat-${thread.id}`,
           urgent: true,
         });
+      }
+
+      // Telegram alert to admin (same chats as the order alerts):
+      // every support message from a customer/restaurant/rider, and the
+      // FIRST message of each order chat. Never blocks the reply.
+      if (deps.sendTelegram && role !== "support") {
+        (async () => {
+          let isFirst = false;
+          if (thread.kind === "order") {
+            const c = await db.select({ n: sql<number>`count(*)::int` }).from(chatMessages).where(eq(chatMessages.threadId, thread.id));
+            isFirst = (c[0]?.n || 0) <= 1;
+          }
+          if (thread.kind !== "support" && !isFirst) return;
+          const who = `${escHtml(senderName)} (${role})`;
+          const text = body ? escHtml(body.slice(0, 500)) : "📷 Sent a photo";
+          const header = thread.kind === "support"
+            ? `💬 <b>Support chat</b> — ${who}`
+            : `💬 <b>New order chat</b> #${escHtml(String(thread.orderId || "").substring(0, 8))} — ${who}`;
+          const link = thread.kind === "support" ? `${PUBLIC_APP_URL}/admin/support` : `${PUBLIC_APP_URL}/admin/orders`;
+          await deps.sendTelegram!(`${header}\n"${text}"${validOrderRef ? `\nOrder: #${escHtml(validOrderRef.substring(0, 8))}` : ""}\n👉 <a href="${link}">Open in admin</a>`);
+        })().catch((e) => console.error("[chat] telegram alert failed", e));
       }
 
       res.json({ success: true, message: msg });
@@ -490,6 +522,45 @@ export function registerChatRoutes(app: any, deps: Deps) {
     if (!(deps.isAdminUser(me) || (await deps.isActiveEmployee(me)))) { res.status(403).json({ error: "Staff only." }); return null; }
     return me;
   };
+
+  // Staff START a support chat with a customer / restaurant / rider (it
+  // appears in their app's support chat; the first staff message beeps
+  // and pushes to them). Re-uses their existing support chat if any.
+  app.post("/api/chat/support/start", verifyTokenOptional, async (req: any, res: any) => {
+    try {
+      const me = await requireStaff(req, res); if (!me) return;
+      const userId = typeof req.body?.userId === "string" ? req.body.userId : "";
+      const role = ["customer", "rider", "vendor"].includes(req.body?.role) ? req.body.role : "customer";
+      const target = userId ? await loadUser(userId) : null;
+      if (!target) return res.status(404).json({ error: "User not found." });
+      if (role === "vendor" && !(await db.select({ id: vendors.id }).from(vendors).where(eq(vendors.userId, userId)).limit(1)).length) {
+        return res.status(400).json({ error: "This person has no restaurant account." });
+      }
+      if (role === "rider" && !(await db.select({ id: riders.id }).from(riders).where(eq(riders.userId, userId)).limit(1)).length) {
+        return res.status(400).json({ error: "This person has no rider account." });
+      }
+      const find = () => db.select().from(chatThreads)
+        .where(and(eq(chatThreads.kind, "support"), eq(chatThreads.ownerUserId, userId), eq(chatThreads.ownerRole, role))).limit(1);
+      let thread = (await find())[0] as any;
+      if (!thread) {
+        await db.insert(chatThreads).values({ id: newId("ct"), kind: "support", ownerUserId: userId, ownerRole: role, status: "open", createdAt: new Date().toISOString() } as any).onConflictDoNothing();
+        thread = (await find())[0];
+      }
+      const meRow = await loadUser(me.id);
+      const attach = typeof req.body?.orderId === "string" ? req.body.orderId.slice(0, 64) : null;
+      await db.update(chatThreads).set({
+        status: "open",
+        assignedTo: thread.assignedTo || me.id,
+        assignedName: thread.assignedName || meRow?.name || "Staff",
+        ...(attach ? { attachedOrderId: attach } : {}),
+      } as any).where(eq(chatThreads.id, thread.id));
+      io.to("staff").emit("chat_thread_update", { threadId: thread.id });
+      res.json({ threadId: thread.id });
+    } catch (e) {
+      console.error("[chat] support start failed", e);
+      res.status(500).json({ error: "Could not start the chat." });
+    }
+  });
 
   app.get("/api/chat/support/inbox", verifyTokenOptional, async (req: any, res: any) => {
     try {
