@@ -31,6 +31,7 @@ import {
   payoutLogs,
 } from "./src/db/schema.ts";
 import { registerChatRoutes } from "./src/server/chat.ts";
+import { registerRiderTelegram, setupRiderBotWebhook, postJobToRiders, closeJobPost } from "./src/server/riderTelegram.ts";
 import { registerExtraRoutes, loadMapSettings, checkCoverage, googleTileConfig } from "./src/server/extras.ts";
 import { quoteOrder, validCoord, loadPricingSettings, DEFAULT_DELIVERY_PRICING } from "./src/server/pricing.ts";
 import { uploadPublicImage, uploadPrivateImage, getSignedPrivateUrl, isPublicR2Configured, isPrivateR2Configured } from "./src/server/r2.ts";
@@ -1950,6 +1951,49 @@ function publicGatewayView(gw: any, isAdmin: boolean) {
 }
 
 // 2. Database Synchronization Endpoint: LOAD
+// ONE restaurant per account (the vendor dashboard can only show one).
+// To allow owners several restaurants later, set
+// ALLOW_MULTIPLE_RESTAURANTS=true in .env -- and add a restaurant switcher.
+const ONE_RESTAURANT_PER_ACCOUNT = process.env.ALLOW_MULTIPLE_RESTAURANTS !== "true";
+async function otherVendorOf(userId: string | null | undefined, proposedId: string): Promise<any | null> {
+  if (!ONE_RESTAURANT_PER_ACCOUNT || !userId) return null;
+  const byId = (await db.select({ id: vendors.id }).from(vendors).where(eq(vendors.id, proposedId)).limit(1))[0];
+  if (byId) return null; // editing an existing restaurant: fine
+  return (await db.select().from(vendors).where(eq(vendors.userId, userId)).orderBy(vendors.createdAt).limit(1))[0] || null;
+}
+
+// ONE rider profile per account. Apps create a profile with a fresh id;
+// if this person already has one, that existing profile is used instead
+// (two profiles split jobs, deliveries and earnings between them).
+async function existingRiderIdFor(userId: string | null | undefined, proposedId: string): Promise<{ id: string; existing: any | null }> {
+  const byId = (await db.select().from(riders).where(eq(riders.id, proposedId)).limit(1))[0];
+  if (byId) return { id: byId.id, existing: byId };
+  if (!userId) return { id: proposedId, existing: null };
+  const byUser = (await db.select().from(riders).where(eq(riders.userId, userId)).orderBy(riders.createdAt).limit(1))[0];
+  return byUser ? { id: byUser.id, existing: byUser } : { id: proposedId, existing: null };
+}
+
+// The orders a rider needs: every order assigned to any of this person's
+// approved rider profiles, plus open jobs (food READY with no rider, and
+// receipt-pickup errands waiting for a rider). The customer's phone is
+// removed wherever the rider has no current need for it.
+async function loadRiderJobsFor(userId: string): Promise<any[]> {
+  const myRiderRecords = await db.select({ id: riders.id, status: riders.status }).from(riders).where(eq(riders.userId, userId));
+  const myApprovedRiderIds = myRiderRecords.filter((r: any) => r.status === "approved").map((r: any) => r.id);
+  if (myApprovedRiderIds.length === 0) return [];
+  const rows = await db.select().from(orders).where(
+    or(
+      inArray(orders.riderId, myApprovedRiderIds),
+      and(isNull(orders.riderId), eq(orders.status, "ready")),
+      and(isNull(orders.riderId), eq(orders.orderType, "receipt_pickup"), eq(orders.status, "pending"))
+    )
+  ).orderBy(desc(orders.createdAt)).limit(400);
+  return rows.map((ro: any) => {
+    const active = ro.riderId && !["delivered", "cancelled"].includes(ro.status);
+    return active ? ro : { ...ro, customerPhone: "" };
+  });
+}
+
 app.get("/api/sync/load", verifyTokenOptional, async (req: any, res: any) => {
   try {
     const reqUser = req.user;
@@ -2035,9 +2079,10 @@ app.get("/api/sync/load", verifyTokenOptional, async (req: any, res: any) => {
       ] = await Promise.all([
         db.select().from(users).where(eq(users.id, reqUser.id)),
         db.select().from(orders).where(ordersFilter).orderBy(desc(orders.createdAt)),
-        reqUser.roles?.includes("rider")
-          ? db.select().from(riders).where(eq(riders.userId, reqUser.id))
-          : Promise.resolve([]),
+        // Always the person's own rider profile(s), even before they have
+        // the rider role -- otherwise the app didn't know an application
+        // was pending and let them apply again (a duplicate profile).
+        db.select().from(riders).where(eq(riders.userId, reqUser.id)),
         db.select().from(userSavedAddresses).where(eq(userSavedAddresses.userId, reqUser.id)),
         db.select().from(walletTransactions).where(eq(walletTransactions.userId, reqUser.id)),
         // Own notifications plus platform-wide announcements ("all").
@@ -2051,26 +2096,9 @@ app.get("/api/sync/load", verifyTokenOptional, async (req: any, res: any) => {
       // (a) every order assigned to this rider and (b) open jobs waiting
       // for a rider -- with the customer's phone removed wherever the
       // rider has no current need for it (unclaimed jobs, finished ones).
-      const myRiderRecords = await db.select({ id: riders.id, status: riders.status }).from(riders).where(eq(riders.userId, reqUser.id));
-      const myApprovedRiderIds = myRiderRecords.filter((r: any) => r.status === "approved").map((r: any) => r.id);
-      if (myApprovedRiderIds.length > 0) {
-        const riderOrders = await db.select().from(orders).where(
-          or(
-            inArray(orders.riderId, myApprovedRiderIds),
-            // Open jobs: only once the restaurant marks the food READY for
-            // pickup (they used to appear the moment admin accepted).
-            and(isNull(orders.riderId), eq(orders.status, "ready")),
-            // Receipt-pickup errands sit at "pending" until a rider takes
-            // them -- the rider board shows them, but they were never sent.
-            and(isNull(orders.riderId), eq(orders.orderType, "receipt_pickup"), eq(orders.status, "pending"))
-          )
-        ).orderBy(desc(orders.createdAt)).limit(400);
-        const seen = new Set(allOrders.map((o: any) => o.id));
-        for (const ro of riderOrders) {
-          if (seen.has(ro.id)) continue;
-          const active = ro.riderId && !["delivered", "cancelled"].includes(ro.status);
-          allOrders.push(active ? ro : { ...ro, customerPhone: "" });
-        }
+      const seen = new Set(allOrders.map((o: any) => o.id));
+      for (const ro of await loadRiderJobsFor(reqUser.id)) {
+        if (!seen.has(ro.id)) allOrders.push(ro);
       }
 
       if (allOrders.length > 0) {
@@ -2085,6 +2113,18 @@ app.get("/api/sync/load", verifyTokenOptional, async (req: any, res: any) => {
     // OWN department/permissions to decide what to show them -- this is a
     // narrow, safe self-lookup (only ever returns the requester's own
     // record, never anyone else's), independent of the admin-only bulk list.
+    // ADMIN + RIDER on one account: the admin branch above loads no orders
+    // (admin pages fetch their own), so the Rider view had an empty job
+    // board and lost its active deliveries on every reopen. Send this
+    // person's rider jobs too; the app merges them (ordersOmitted below).
+    if (isAdmin && reqUser) {
+      const riderJobs = await loadRiderJobsFor(reqUser.id);
+      if (riderJobs.length > 0) {
+        allOrders = riderJobs;
+        allOrderItems = await db.select().from(orderItems).where(inArray(orderItems.orderId, riderJobs.map((o: any) => o.id)));
+      }
+    }
+
     let myEmployeeProfile: any = null;
     if (!isAdmin && reqUser && (reqUser.role === "employee" || reqUser.roles?.includes("employee"))) {
       const ownRecord = await db.select().from(employees)
@@ -2344,6 +2384,10 @@ app.post("/api/sync/save", verifyTokenOptional, async (req, res) => {
         // cancellation can never be duplicated by reopening.
         const newStatus = "pending";
         await db.update(orders).set({ status: newStatus }).where(eq(orders.id, payload.orderId));
+        // A reopened receipt pickup is an open job again: re-post it.
+        if (existingOrder.orderType === "receipt_pickup" && !existingOrder.riderId) {
+          postJobToRiders({ ...existingOrder, status: newStatus });
+        }
 
         // Immutable audit trail entry. There is deliberately no endpoint
         // anywhere that edits or deletes rows in this table -- "immutable"
@@ -2500,6 +2544,12 @@ app.post("/api/sync/save", verifyTokenOptional, async (req, res) => {
 
       case "VENDORS_BULK":
         for (const v of payload) {
+          // One restaurant per account: never create a second one here.
+          const other = await otherVendorOf(v.userId, v.id);
+          if (other) {
+            console.warn(`[vendors] Skipped creating a second restaurant "${v.name}" for user ${v.userId} (already has "${other.name}").`);
+            continue;
+          }
           await db.insert(vendors).values({
             id: v.id,
             userId: v.userId,
@@ -2558,6 +2608,24 @@ app.post("/api/sync/save", verifyTokenOptional, async (req, res) => {
         break;
 
       case "VENDOR_UPSERT": {
+        // One restaurant per account: a NEW restaurant for someone who
+        // already has one is refused (re-applying after a rejection reuses it).
+        let isVendorReapplication = false;
+        {
+          const other = await otherVendorOf(payload.userId, payload.id);
+          if (other) {
+            if (other.status === "rejected" && payload.userId === reqUser?.id) {
+              payload.id = other.id; // re-application: same restaurant record
+              isVendorReapplication = true;
+            } else {
+              return res.status(409).json({
+                error: payload.userId === reqUser?.id
+                  ? (other.status === "approved" ? "You already have a restaurant account." : "Your restaurant application is already waiting for approval.")
+                  : `This person already has a restaurant (${other.name}). Each account can have one restaurant -- use a different account for another restaurant.`,
+              });
+            }
+          }
+        }
         // An employee with manage_vendors gets the same bypass as full
         // admin here -- without it, they fall through to the ownership
         // check below same as any other non-owner, and get blocked.
@@ -2579,6 +2647,7 @@ app.post("/api/sync/save", verifyTokenOptional, async (req, res) => {
             payload.status = "pending";
             payload.rating = 5.0;
           }
+          if (isVendorReapplication) payload.status = "pending";
         }
         // Upload to the PUBLIC bucket if these are genuine new base64
         // uploads; falls back to the original value unchanged if R2 isn't
@@ -2968,6 +3037,19 @@ app.post("/api/sync/save", verifyTokenOptional, async (req, res) => {
           }
         }
 
+        // ONE RIDER PER JOB, for everyone (riders, admin+rider accounts,
+        // manual assigning, Telegram): giving an order its first rider only
+        // succeeds if it still has none at this exact moment.
+        if (!isNew && !existingOrder[0].riderId && payload.riderId) {
+          const lock = await db.update(orders)
+            .set({ riderId: payload.riderId, riderName: payload.riderName })
+            .where(and(eq(orders.id, payload.id), or(isNull(orders.riderId), eq(orders.riderId, payload.riderId))))
+            .returning({ id: orders.id });
+          if (lock.length === 0) {
+            return res.status(409).json({ error: "Another rider has already taken this delivery.", jobTaken: true });
+          }
+        }
+
         if (!isNew && existingOrder[0].riderId && !payload.riderId) {
           // Nobody "un-assigns" a rider by leaving the field empty -- that
           // only happens when an app sends an out-of-date copy.
@@ -3260,6 +3342,11 @@ app.post("/api/sync/save", verifyTokenOptional, async (req, res) => {
 
         // Alert riders when the food is READY for pickup and has no rider
         // (this used to fire as soon as the order was accepted).
+        if (statusChanged && !payload.riderId && (payload.status === "ready" || (savedOrderType === "receipt_pickup" && payload.status === "pending"))) {
+          // Riders' Telegram group: post it with a "Take job" button.
+          const fresh = (await db.select().from(orders).where(eq(orders.id, payload.id)).limit(1))[0];
+          if (fresh) postJobToRiders(fresh);
+        }
         if (statusChanged && payload.status === "ready" && !payload.riderId) {
           io.to("riders").emit("new_delivery_job", { orderId: payload.id, vendorName: payload.vendorName });
           
@@ -3366,6 +3453,8 @@ app.post("/api/sync/save", verifyTokenOptional, async (req, res) => {
 
       case "RIDERS_BULK":
         for (const r of payload) {
+          // Never create a second profile for someone who already has one.
+          r.id = (await existingRiderIdFor(r.userId, r.id)).id;
           await db.insert(riders).values({
             id: r.id,
             userId: r.userId,
@@ -3391,16 +3480,32 @@ app.post("/api/sync/save", verifyTokenOptional, async (req, res) => {
       case "RIDER_UPSERT": {
         // Same pattern as VENDOR_UPSERT -- an employee with manage_riders
         // bypasses the ownership check the same way admin does.
-        if (!isAdmin && !(await hasPermission(reqUser, "manage_riders"))) {
-          if (payload.userId !== reqUser.id) return res.status(403).json({ error: "Forbidden: You do not own this account." });
-          const existing = await db.select().from(riders).where(eq(riders.id, payload.id)).limit(1);
-          if (existing.length > 0) {
-            if (existing[0].userId !== reqUser.id) return res.status(403).json({ error: "Forbidden" });
-            payload.status = existing[0].status;
-            payload.userId = existing[0].userId;
-          } else {
-            payload.status = "pending";
+        const isRiderManager = isAdmin || (await hasPermission(reqUser, "manage_riders"));
+        if (!isRiderManager && payload.userId !== reqUser.id) {
+          return res.status(403).json({ error: "Forbidden: You do not own this account." });
+        }
+        // One profile per account: reuse the one this person already has.
+        const resolved = await existingRiderIdFor(payload.userId, payload.id);
+        if (resolved.existing) {
+          if (resolved.existing.userId !== payload.userId && !isRiderManager) return res.status(403).json({ error: "Forbidden" });
+          const isNewApplication = resolved.existing.id !== payload.id;
+          payload.id = resolved.existing.id;
+          payload.userId = resolved.existing.userId;
+          if (!isRiderManager) {
+            if (isNewApplication && resolved.existing.status !== "rejected") {
+              // Applying again while already pending/approved: no duplicate.
+              return res.status(409).json({
+                error: resolved.existing.status === "approved"
+                  ? "You already have an approved rider account."
+                  : "Your rider application is already waiting for approval.",
+                rider: resolved.existing,
+              });
+            }
+            // Re-applying after a rejection reuses the same profile.
+            payload.status = isNewApplication ? "pending" : resolved.existing.status;
           }
+        } else if (!isRiderManager) {
+          payload.status = "pending";
         }
         await db.insert(riders).values({
           id: payload.id,
@@ -4084,6 +4189,8 @@ app.post("/api/sync/save", verifyTokenOptional, async (req, res) => {
           const keepFullOpen = [confirmedData.vendorId, confirmedData.customerId, "admin"].filter(Boolean) as string[];
           io.to("riders").except(keepFullOpen).emit("sync_update", { type, payload: { ...confirmedData, customerPhone: "" } });
         } else if (confirmedData.riderId || !["ready", "pending"].includes(confirmedData.status)) {
+          // Riders' Telegram group: mark the post "Taken by …" / "Cancelled".
+          closeJobPost(confirmedData);
           // Taken or cancelled: other riders only need to know it's gone
           // from the board -- not the customer's name or address.
           const gone = {
@@ -4588,6 +4695,12 @@ app.post("/api/checkout", verifyTokenOptional, async (req: any, res: any) => {
     // Emit Socket Event (To be added via Socket.io later)
     io.to(vendorId).emit("new_order", { orderId, vendorId, order: newOrderPayload });
     io.to("admin").emit("new_order", { orderId, vendorId, order: newOrderPayload });
+    // Receipt pickups go straight to riders (no kitchen step).
+    if (isReceiptPickup && initialStatus === "pending") {
+      db.select().from(orders).where(eq(orders.id, orderId)).limit(1)
+        .then((rows) => rows[0] && postJobToRiders(rows[0]))
+        .catch((e) => console.error("[riders-bot] receipt post failed:", e));
+    }
 
     // Web Push Notification to Vendor and Admin
     // (Subscriptions are stored under USER IDs -- this used to send to the
@@ -4945,7 +5058,8 @@ app.post("/api/push/unsubscribe", async (req: any, res: any) => {
 
 
 // In-app chat (order chats + 24/7 support inbox) -- see src/server/chat.ts
-registerChatRoutes(app, { io, verifyTokenOptional, sendPushToUsers, isAdminUser, isActiveEmployee });
+registerChatRoutes(app, { io, verifyTokenOptional, sendPushToUsers, isAdminUser, isActiveEmployee, sendTelegram: sendTelegramNotification });
+registerRiderTelegram(app, { io, verifyTokenOptional, sendPushToUsers, port: PORT, jwtSecret: JWT_SECRET });
 registerExtraRoutes(app, { io, verifyTokenOptional, sendPushToUsers, isAdminUser, hasPermission });
 
 // Structured logger
@@ -5064,6 +5178,8 @@ async function startServer() {
     if (!process.env.VERCEL) {
       server.listen(PORT, () => {
         logger.server(`Server running on port ${PORT}`);
+        // Riders' Telegram bot: point it at our webhook.
+        setupRiderBotWebhook().catch((e) => console.error("[riders-bot] setup failed:", e));
       });
     }
   } catch (error) {
