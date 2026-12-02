@@ -31,6 +31,10 @@ export const ChatThreadView: React.FC<Props> = ({ threadId, myUserId, quickRepli
   const [loading, setLoading] = useState(true);
   const [hasMore, setHasMore] = useState(false);
   const [canWrite, setCanWrite] = useState(false);
+  // Admin viewing someone else's order chat: view-only until they choose
+  // to join; then their messages show as "Owode Support".
+  const [staffCanJoin, setStaffCanJoin] = useState(false);
+  const [joined, setJoined] = useState(false);
   const [text, setText] = useState("");
   const [photo, setPhoto] = useState<string | null>(null);
   const [orderRef, setOrderRef] = useState<string>("");
@@ -57,6 +61,8 @@ export const ChatThreadView: React.FC<Props> = ({ threadId, myUserId, quickRepli
         setMessages(d.messages);
         setHasMore(d.hasMore);
         setCanWrite(d.canWrite);
+        setStaffCanJoin(!!d.staffCanJoin);
+        setJoined(false);
         stickToBottom.current = true;
         scrollDown();
       })
@@ -149,8 +155,21 @@ export const ChatThreadView: React.FC<Props> = ({ threadId, myUserId, quickRepli
 
       {error && <p className="text-[11px] text-red-600 font-semibold px-1 py-1">{error}</p>}
 
-      {canWrite ? (
+      {canWrite && staffCanJoin && !joined ? (
+        <div className="border-t border-gray-100 pt-2 py-2 flex flex-col items-center gap-1.5">
+          <p className="text-[11px] text-gray-500 flex items-center gap-1.5"><Lock className="w-3.5 h-3.5" /> View only</p>
+          <button onClick={() => setJoined(true)}
+            className="px-4 py-2 rounded-xl bg-[#070329] text-white text-[12px] font-bold cursor-pointer">
+            Join as Owode Support
+          </button>
+        </div>
+      ) : canWrite ? (
         <div className="border-t border-gray-100 pt-2 space-y-2">
+          {staffCanJoin && (
+            <p className="text-[10px] text-sky-700 bg-sky-50 rounded-lg px-2 py-1">
+              You're in this chat as <b>Owode Support</b>. Everyone in it sees your messages and is notified.
+            </p>
+          )}
           {quickReplies && quickReplies.length > 0 && (
             <div className="flex gap-1.5 overflow-x-auto pb-1">
               {quickReplies.map((q) => (

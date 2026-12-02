@@ -44,7 +44,7 @@ export const chatApi = {
   orderThreads: (orderId: string) =>
     call<{ threads: OrderThread[] }>(`/api/chat/order/${encodeURIComponent(orderId)}`, { headers: authHeaders() }),
   messages: (threadId: string, before?: string) =>
-    call<{ messages: ChatMessage[]; canWrite: boolean; closesAt: number | null; myRole: string | null; hasMore: boolean }>(
+    call<{ messages: ChatMessage[]; canWrite: boolean; closesAt: number | null; myRole: string | null; hasMore: boolean; staffCanJoin?: boolean }>(
       `/api/chat/threads/${threadId}/messages${before ? `?before=${encodeURIComponent(before)}` : ""}`,
       { headers: authHeaders() }
     ),
@@ -59,6 +59,10 @@ export const chatApi = {
   openSupport: (role: "customer" | "rider" | "vendor") =>
     call<{ thread: { id: string; status: string; assignedName: string | null }; recentOrders: any[] }>(`/api/chat/support/open`, {
       method: "POST", headers: authHeaders(true), body: JSON.stringify({ role }),
+    }),
+  startSupport: (userId: string, role: "customer" | "vendor" | "rider", orderId?: string) =>
+    call<{ threadId: string }>(`/api/chat/support/start`, {
+      method: "POST", headers: authHeaders(true), body: JSON.stringify({ userId, role, orderId }),
     }),
   inbox: (status: "active" | "resolved") =>
     call<{ threads: any[] }>(`/api/chat/support/inbox?status=${status}`, { headers: authHeaders() }),
