@@ -134,6 +134,13 @@
       "when": 1794712286153,
       "tag": "0018_payouts_carts",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1794798686153,
+      "tag": "0019_merge_riders_telegram",
+      "breakpoints": true
     }
   ]
 }
