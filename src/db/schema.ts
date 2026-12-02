@@ -438,3 +438,30 @@ export const customerCarts = pgTable("customer_carts", {
 }, (table) => ({
   updatedIdx: index("customer_carts_updated_idx").on(table.updatedAt),
 }));
+
+// Riders' Telegram bot: which Telegram account belongs to which rider.
+export const riderTelegramLinks = pgTable("rider_telegram_links", {
+  telegramUserId: text("telegram_user_id").primaryKey(),
+  riderId: text("rider_id").notNull(),
+  userId: text("user_id").notNull(),
+  telegramName: text("telegram_name"),
+  linkedAt: text("linked_at").notNull(),
+});
+
+// One-time codes behind the rider app's "Connect Telegram" button.
+export const riderTelegramCodes = pgTable("rider_telegram_codes", {
+  code: text("code").primaryKey(),
+  riderId: text("rider_id").notNull(),
+  userId: text("user_id").notNull(),
+  expiresAt: text("expires_at").notNull(),
+});
+
+// The group post for each job, so it can be marked "Taken by …".
+export const telegramJobPosts = pgTable("telegram_job_posts", {
+  orderId: text("order_id").primaryKey(),
+  chatId: text("chat_id").notNull(),
+  messageId: integer("message_id").notNull(),
+  postedAt: text("posted_at").notNull(),
+  closedAt: text("closed_at"),
+  closedNote: text("closed_note"),
+});
