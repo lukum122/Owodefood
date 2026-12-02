@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { useDatabase } from "../context/DatabaseContext";
+import { RiderTelegramConnect } from "../components/RiderTelegramConnect";
 import { MapPin, Store, DollarSign, Clock, Compass, HelpCircle, Bike, CheckCircle2, Truck, Phone, RefreshCw } from "lucide-react";
 
 export const RiderDashboard: React.FC = () => {
@@ -83,6 +84,7 @@ export const RiderDashboard: React.FC = () => {
 
   return (
     <div className="space-y-8 font-sans">
+      <RiderTelegramConnect />
       <div className="flex justify-end">
         <button
           onClick={doRefresh}

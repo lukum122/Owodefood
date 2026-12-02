@@ -7,6 +7,7 @@ import { compressImageToDataUrl } from "../imageUtils";
 import { SecureImage } from "../components/SecureImage";
 import { DeliveryCodePanel } from "../components/DeliveryCodePanel";
 import { OrderChatButton } from "../chat/OrderChatButton";
+import { MessageUserButton, OrderMessageButtons } from "../chat/MessageUserButton";
 import { OrderTrackingMap } from "../map/OrderTrackingMap";
 import { Trash2, ShieldAlert, CheckCircle, XCircle, Store, Bike, Users, Shield, Save, Star, Smartphone, Compass, MapPin, Plus, CreditCard, Lock, Settings, Landmark, Eye, EyeOff, Clock, DollarSign, X, Edit, Pill, Apple, UtensilsCrossed, Truck, Layers, Coins, ClipboardList, Megaphone, Image as ImageIcon } from "lucide-react";
 import * as LucideIcons from "lucide-react";
@@ -714,6 +715,7 @@ export const AdminOrders: React.FC = () => {
                   </p>
                 </div>
                 <DeliveryCodePanel order={selectedOrder} />
+                <OrderMessageButtons order={selectedOrder} />
                 <OrderChatButton orderId={selectedOrder.id} observer compact />
                 {["accepted", "preparing", "ready", "out_for_delivery"].includes(selectedOrder.status) && (
                   <OrderTrackingMap orderId={selectedOrder.id} status={selectedOrder.status} />
@@ -2106,6 +2108,7 @@ export const AdminOrders: React.FC = () => {
                   <>
                     <div>
                       <h3 className="font-bold text-lg text-gray-950">{customer.name}</h3>
+                      <div className="mt-2"><MessageUserButton userId={customer.id} role="customer" /></div>
                       {customer.isSuspended && (
                         <span className="inline-block mt-1 px-2 py-0.5 rounded-full bg-red-100 text-red-700 text-[9px] font-black uppercase tracking-wider">Suspended</span>
                       )}
@@ -2611,6 +2614,7 @@ export const AdminVendors: React.FC = () => {
                               </div>
                             ) : v.status === "approved" ? (
                               <div className="flex gap-1">
+                                <MessageUserButton userId={v.userId} role="vendor" label="Message" />
                                 <button
                                   onClick={() => handleApproval(v.id, "suspended")}
                                   className="py-1 px-2.5 bg-red-50 hover:bg-red-105 text-red-600 font-bold border border-red-100 rounded-lg cursor-pointer text-[10px] transition"
@@ -3415,6 +3419,8 @@ export const AdminRiders: React.FC = () => {
                             </button>
                           </>
                         ) : r.status === "approved" ? (
+                          <>
+                          <MessageUserButton userId={r.userId} role="rider" label="Message" />
                           <button
                             onClick={() => handleApproval(r.id, "suspended")}
                             className="py-1 px-2 bg-red-50 hover:bg-red-105 text-red-650 font-bold border border-red-100 rounded-lg cursor-pointer flex items-center gap-1 text-[10px]"
@@ -3422,6 +3428,7 @@ export const AdminRiders: React.FC = () => {
                             <XCircle className="w-3.5 h-3.5" />
                             Suspend
                           </button>
+                          </>
                         ) : (
                           <button
                             onClick={() => handleApproval(r.id, "approved")}

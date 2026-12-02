@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { ArrowLeft, CheckCircle2, Headphones, Loader2, Phone, RotateCcw, UserCheck } from "lucide-react";
 import { useDatabase } from "../context/DatabaseContext";
 import { chatApi, onChatMessage, onChatThreadUpdate, refreshUnread } from "../chat/chatApi";
@@ -40,7 +41,9 @@ export const AdminSupportInbox: React.FC = () => {
   const { currentUser, currency } = useDatabase();
   const [tab, setTab] = useState<"active" | "resolved">("active");
   const [threads, setThreads] = useState<InboxThread[] | null>(null);
-  const [selected, setSelected] = useState<string | null>(null);
+  // "Message customer/restaurant/rider" buttons open the inbox at a chat.
+  const [searchParams] = useSearchParams();
+  const [selected, setSelected] = useState<string | null>(searchParams.get("thread"));
   const [context, setContext] = useState<any>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
