@@ -732,7 +732,10 @@ export const DatabaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           // Admins get no orders in this load (their pages fetch their own).
           // Replacing the list with that empty one wiped the admin Orders
           // page every minute -> "Order not found" until a refresh.
+          // For admins, data.orders holds only their rider jobs (if they are
+          // also a rider) -- merge those in, never replace the admin list.
           if (!data.ordersOmitted) setOrders(sortedOrders);
+          else if (sortedOrders.length > 0) mergeOrdersIntoContext(sortedOrders);
           setPaymentGateways(data.paymentGateways || []);
 
           if (data.savedAddresses) {
@@ -2052,8 +2055,8 @@ export const DatabaseProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     // Trust what the server actually confirmed/saved over our own optimistic copy.
     const confirmedRider = result.rider ? { ...newRider, ...result.rider } : newRider;
-    // Filter out previously rejected rider profile to allow re-application
-    const updatedRiders = riders.filter(r => r.userId !== currentUser.id || r.status !== "rejected").concat(confirmedRider);
+    // One profile per account: replace whatever we had for this person.
+    const updatedRiders = riders.filter(r => r.userId !== currentUser.id && r.id !== confirmedRider.id).concat(confirmedRider);
     setRiders(updatedRiders);
 
     addNotification(
